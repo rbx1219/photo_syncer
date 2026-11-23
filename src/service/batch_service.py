@@ -1,4 +1,7 @@
-from models import UploadBatch, ExistPerson
+import json
+from datetime import datetime, timezone
+
+from models import UploadBatch
 from models.database import SessionLocal
 from service.user_service import get_user_info_service
 from lib.google import authenticate
@@ -18,7 +21,12 @@ def get_next_batch_number(db, username):
         next_batch_num = last_batch.batch_number + 1
     return next_batch_num
 
-def create_new_batch(auth):
+def create_new_batch(auth, person_id=None, num_photos=None):
+    """建立 pending 批次。
+
+    upload_person / count 記的是「這次」要上傳的人物與張數。舊版用 exist_person_photos 裡
+    最新一筆的人物、以及該表總筆數，所以第 145 批（暖 200 張）被記成「玄 402 張」。
+    """
     db = SessionLocal()
     try:
         creds = authenticate()
@@ -27,39 +35,22 @@ def create_new_batch(auth):
         if not user_name:
             raise ValueError("使用者名稱為空")
 
-        person_name = None  # <--- 預設值
-
-        count = db.query(ExistPerson).count()
-        latest_photo = db.query(ExistPerson).order_by(ExistPerson.uploaded_at.desc()).first()
-
-        if latest_photo is None:
-            logging.error("資料庫中無任何 ExistPerson 紀錄，將使用 '所有人' 作為上傳人")
-            person_name = '所有人'   # <--- 這裡補上
-        else:
-            if latest_photo.person_id is None:
-                logging.error("最新照片的 person_id 為 None，將使用 '所有人' 作為上傳人")
-                person_name = '所有人'
-            else:
-                logging.error(f"最新照片的 person_id: {latest_photo.person_id}")
-                person_name = get_person_name(auth, latest_photo.person_id)
-
+        person_name = get_person_name(auth, person_id) if person_id else '所有人'
         if not person_name:
-            logging.warning("無法取得 Person 名稱，將使用 '未知' 作為上傳人")
             person_name = '未知'
 
         next_batch_num = get_next_batch_number(db, user_name)
         new_batch = UploadBatch(
             uploaded_by=user_name,
             batch_number=next_batch_num,
-            count=count,
+            count=int(num_photos) if num_photos else 0,
             upload_person=person_name,
             status="pending"
         )
-        logging.error(f"建立新的 Batch: {next_batch_num} 由 {user_name} 上傳，共 {count} 張照片")
-
         db.add(new_batch)
         db.commit()
         db.refresh(new_batch)
+        logging.info("建立第 %s 批次（id %s）：%s 上傳 %s %s 張", next_batch_num, new_batch.id, user_name, person_name, new_batch.count)
         return new_batch
     except Exception as e:
         db.rollback()
@@ -87,6 +78,30 @@ def update_batch_status(batch_id: int, status: str) -> bool:
         return False
     finally:
         db.close()  # ✅ 不要忘了關閉 session，避免 connection pool 滿
+
+def finish_batch(batch_id, status, uploaded=None, failures=None, error_summary=None) -> bool:
+    """寫入最終狀態與結果（成功張數、每張失敗的原因），之後不靠 log 也查得到。"""
+    db = SessionLocal()
+    try:
+        batch = db.query(UploadBatch).filter(UploadBatch.id == batch_id).first()
+        if not batch:
+            logging.warning(f"找不到批次 ID {batch_id}，無法寫入結果")
+            return False
+        failures = failures or []
+        batch.status = status
+        batch.uploaded = uploaded
+        batch.failed_count = len(failures)
+        batch.error_summary = error_summary
+        batch.failures = json.dumps(failures, ensure_ascii=False) if failures else None
+        batch.finished_at = datetime.now(timezone.utc)
+        db.commit()
+        return True
+    except Exception as e:
+        db.rollback()
+        logging.error(f"寫入批次結果失敗：{e}")
+        return False
+    finally:
+        db.close()
 
 def get_person_name(auth, person_id):
     try:

@@ -33,9 +33,12 @@
 1. `get_or_create_album(albumName)`
 2. `update_people_list`
 3. 清空 Google 相簿既有內容（`move_items_to_trash_album` 複製到「待刪除照片」相簿，再 `batchRemoveMediaItems`，每批 49）
-4. `run_upload`：`get_photos_upload_to_album`（`service/google_service.py`）從 DB 隨機挑 `numPhotos` 張該人物照片 → 寫入 ExistPerson → 16 條下載 thread（Synology → `SYNO_DOWNLOAD_DIR`）+ 16 條上傳 thread（`/v1/uploads` 取 upload token）→ `add_photos_to_album`（每批 45）
+4. `run_upload`：`get_photos_upload_to_album`（`service/google_service.py`）從 DB 隨機挑 `numPhotos` 張該人物照片 → 寫入 ExistPerson → 16 條下載 thread（Synology → `SYNO_DOWNLOAD_DIR`）+ 4 條上傳 thread（`/v1/uploads` 取 upload token；逾時／連線中斷／429／5xx 重試 3 次）→ `add_photos_to_album`（每批 45，逐張檢查 `newMediaItemResults` 的 status）
+   - 上傳 timeout 是 `(60, 300)`：requests 送 body 時用的是**第一個值**，舊版 10 秒＋16 條並行塞滿上行頻寬，大圖會 `The write operation timed out`（2026-11-23 第 145 批 17/200 張失敗）。
 5. 更新 batch status `uploading` → `success`/`failed`，LINE notify。
-   - 下載／上傳失敗的照片會被計數，不會讓整批卡住；部分失敗仍算 `success`，但使用者看到「成功 x/y 張」、管理員收到靜音 Telegram。
+   - 下載／上傳失敗的照片會被計數，不會讓整批卡住；部分失敗仍算 `success`，但使用者看到「成功 x/y 張（原因）」、管理員收到含原因分組的 Telegram。
+   - **結果寫進 DB**（`finish_batch`）：`uploaded_batches` 的 `uploaded`、`failed_count`、`error_summary`、`failures`（JSON：[[檔名, 原因]]）、`finished_at`；`GET /upload_batches` 也會回傳。pod 重啟後 log 消失，查這裡即可：`select id, status, count, uploaded, error_summary from uploaded_batches order by id desc limit 5;`
+   - `upload_person`／`count` 記的是這次上傳的人物與要求張數（舊版記成 ExistPerson 最新一筆的人物與總筆數）。
    - 全部失敗、沒有照片、加進相簿失敗都拋 `UploadError` → `failed`，同時通知使用者（LINE）與管理員（Telegram）。
    - 通知一律走 `utils/alert.py`（有 timeout、不拋例外；告警內容會先 `scrub` 掉 URL query 與 token）。
 
@@ -50,7 +53,7 @@
 | `Album` | `album_photos` | 相簿 ↔ 照片 |
 | `ExistPerson` / `ExistAlbum` | `exist_person_photos` / `exist_album_photos` | **目前已上傳到 Google** 的集合；每次上傳先刪掉該人物的再重寫 |
 | `PhotoBlacklist` | `photo_blacklist` | 不上傳的照片（`photo_id` = `Photo.item_id`） |
-| `UploadBatch` | `uploaded_batches` | 上傳批次紀錄、狀態 |
+| `UploadBatch` | `uploaded_batches` | 上傳批次紀錄、狀態、結果（新欄位由 `models/__init__.py` 的 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` 補上） |
 | `SyncStatus` | `sync_status` | 每個 person 最後同步的照片與拍攝時間 |
 
 關聯 join 一律用 `X.photo_id == Photo.item_id`（不是 `Photo.id`）。欄位名 `exit_*` 是 "exist" 的錯字，但已在 DB 中，不要直接改名。

@@ -55,6 +55,7 @@ def test_download_failure_does_not_hang_and_is_counted(upload_env):
     assert result["requested"] == 6
     assert result["uploaded"] == 5
     assert result["failed"] == ["p2.jpg"]
+    assert result["failures"] == [("p2.jpg", "下載 RuntimeError: NAS 500")]
 
 
 def test_slow_download_does_not_strand_uploaders(upload_env):
@@ -106,7 +107,8 @@ def bg_env():
          patch.object(us, "get_or_create_album", return_value="galbum"), \
          patch.object(us, "update_people_list"), \
          patch.object(us, "move_items_to_trash_album", return_value=False), \
-         patch.object(us, "update_batch_status") as status, \
+         patch.object(us, "update_batch_status"), \
+         patch.object(us, "finish_batch") as status, \
          patch.object(us, "notify_line", return_value=True) as line, \
          patch.object(us, "notify_admin") as admin:
         yield status, line, admin
@@ -117,13 +119,14 @@ def run_bg():
 
 
 def final_status(status_mock):
-    return status_mock.call_args_list[-1].args
+    call = status_mock.call_args_list[-1]
+    return call.args[:2]
 
 
 def test_success_stays_success_even_if_line_notify_fails(bg_env):
     status, line, admin = bg_env
     line.return_value = False
-    with patch.object(us, "run_upload", return_value={"requested": 6, "uploaded": 6, "failed": [], "messages": []}):
+    with patch.object(us, "run_upload", return_value={"requested": 6, "uploaded": 6, "failed": [], "failures": [], "messages": []}):
         run_bg()
     assert final_status(status) == (42, "success")
     admin.assert_not_called()
@@ -131,11 +134,14 @@ def test_success_stays_success_even_if_line_notify_fails(bg_env):
 
 def test_partial_failure_is_success_with_warning(bg_env):
     status, line, admin = bg_env
-    with patch.object(us, "run_upload", return_value={"requested": 6, "uploaded": 4, "failed": ["a", "b"], "messages": []}):
+    failures = [("a", "上傳 逾時（timeout）"), ("b", "上傳 逾時（timeout）")]
+    with patch.object(us, "run_upload", return_value={"requested": 6, "uploaded": 4, "failed": ["a", "b"], "failures": failures, "messages": []}):
         run_bg()
     assert final_status(status) == (42, "success")
-    assert "4/6" in line.call_args.args[1]
-    assert admin.call_args.kwargs.get("silent") is True
+    assert status.call_args.kwargs == {"uploaded": 4, "failures": failures, "error_summary": "上傳 逾時（timeout） ×2"}
+    assert "4/6" in line.call_args.args[1] and "逾時" in line.call_args.args[1]
+    msg = admin.call_args.args[0]
+    assert "上傳 逾時（timeout） ×2" in msg and "uploaded_batches.id = 42" in msg
 
 
 def test_upload_error_marks_failed_and_alerts_admin(bg_env):
@@ -143,6 +149,7 @@ def test_upload_error_marks_failed_and_alerts_admin(bg_env):
     with patch.object(us, "run_upload", side_effect=us.UploadError("沒有可上傳的照片")):
         run_bg()
     assert final_status(status) == (42, "failed")
+    assert status.call_args.kwargs["error_summary"] == "沒有可上傳的照片"
     assert "沒有可上傳的照片" in line.call_args.args[1]
     assert "第 42 批次" in admin.call_args.args[0]
 
@@ -204,3 +211,78 @@ def test_notify_admin_dedups_and_never_raises(monkeypatch):
         alert.notify_admin("x", dedup_key="k")
         alert.notify_admin("x", dedup_key="k")
     assert post.call_count == 1
+
+
+# ---------- 2026-11-23 第 145 批：上傳寫入逾時、batchCreate 個別失敗 ----------
+
+def test_summarize_failures_groups_by_reason():
+    f = [("a", "上傳 逾時（timeout）"), ("b", "下載 連線中斷（ConnectionError）"), ("c", "上傳 逾時（timeout）")]
+    assert us.summarize_failures(f) == "上傳 逾時（timeout） ×2、下載 連線中斷（ConnectionError） ×1"
+
+
+def test_describe_error_write_timeout():
+    e = g.requests.ConnectionError(("Connection aborted.", TimeoutError("The write operation timed out")))
+    assert g.describe_error(e) == "逾時（timeout）"
+    assert g.describe_error(Exception("Upload failed: 429 - quota")) == "Google 回應 HTTP 429"
+
+
+def _resp(code, text="tok"):
+    r = MagicMock(status_code=code, text=text)
+    return r
+
+
+@pytest.fixture
+def photo_file(tmp_path):
+    p = tmp_path / "a.jpg"
+    p.write_bytes(b"x")
+    return str(p)
+
+
+def test_upload_retries_write_timeout_then_succeeds(photo_file):
+    timeout = g.requests.ConnectionError(("Connection aborted.", TimeoutError("The write operation timed out")))
+    with patch.object(g.requests, "post", side_effect=[timeout, _resp(503), _resp(200, "tok-a")]) as post, \
+         patch.object(g.time, "sleep") as sleep:
+        assert g.upload_photo_bytes(MagicMock(token="t"), photo_file) == "tok-a"
+    assert post.call_count == 3 and sleep.call_count == 2
+    assert post.call_args.kwargs["timeout"][0] >= 60  # 寫入階段用的是第一個值
+
+
+def test_upload_gives_up_after_attempts(photo_file):
+    with patch.object(g.requests, "post", return_value=_resp(429, "quota")) as post, patch.object(g.time, "sleep"):
+        with pytest.raises(Exception, match="429"):
+            g.upload_photo_bytes(MagicMock(token="t"), photo_file)
+    assert post.call_count == g.UPLOAD_ATTEMPTS
+
+
+def test_upload_does_not_retry_client_error(photo_file):
+    with patch.object(g.requests, "post", return_value=_resp(400, "bad")) as post, patch.object(g.time, "sleep"):
+        with pytest.raises(Exception, match="400"):
+            g.upload_photo_bytes(MagicMock(token="t"), photo_file)
+    assert post.call_count == 1
+
+
+def test_add_photos_reports_per_item_failures():
+    body = {"newMediaItemResults": [
+        {"uploadToken": "t1", "status": {"message": "Success"}},
+        {"uploadToken": "t2", "status": {"code": 3, "message": "Failed: There was an error while trying to create this media item."}},
+    ]}
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = body
+    with patch.object(g.requests, "post", return_value=resp):
+        failures = g.add_photos_to_album(MagicMock(token="t"), "alb", {"a.jpg": "t1", "b.jpg": "t2"})
+    assert failures == [("b.jpg", "加進相簿失敗：Failed: There was an error while trying to create this media item.")]
+
+
+def test_album_item_failures_reduce_uploaded_count(upload_env):
+    _, _, add = upload_env
+    add.return_value = [("p3.jpg", "加進相簿失敗：x")]
+    result = run_with_deadline(call_run_upload)
+    assert result["uploaded"] == 5
+    assert result["failures"] == [("p3.jpg", "加進相簿失敗：x")]
+
+
+def test_all_album_items_failing_raises(upload_env):
+    _, _, add = upload_env
+    add.return_value = [(p["filename"], "加進相簿失敗：x") for p in PHOTOS]
+    with pytest.raises(us.UploadError, match="加進相簿失敗"):
+        run_with_deadline(call_run_upload)

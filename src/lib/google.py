@@ -1,4 +1,6 @@
 import os
+import random
+import time
 import pickle
 import mimetypes
 import requests
@@ -30,9 +32,14 @@ API_BASE_URL = 'https://photoslibrary.googleapis.com/v1/'
 UPLOAD_PHOTO_BYTES_ENDPOINT = f'{API_BASE_URL}uploads'
 ADD_MEDIA_ITEMS_TO_ALBUM_ENDPOINT = f'{API_BASE_URL}mediaItems:batchCreate'
 UPLOAD_PHOTO_NUM = 10
-# (連線, 讀取) 秒；上傳原圖可能較久
-UPLOAD_TIMEOUT = (10, 180)
+# (連線, 讀取) 秒。注意：requests/urllib3 在「送出 request body」的階段套用的是第一個值，
+# 不是讀取 timeout。舊版設 10 秒，多張大圖同時上傳把上行頻寬塞滿時，寫入一停頓超過 10 秒就斷線
+# （2026-11-23 第 145 批：200 張裡 17 張 'The write operation timed out'）。
+UPLOAD_TIMEOUT = (60, 300)
 API_TIMEOUT = (10, 60)
+# 上傳 bytes 的重試：逾時、連線中斷、429、5xx 才重試；其餘 4xx 重試也沒用
+UPLOAD_ATTEMPTS = 3
+UPLOAD_BACKOFF_SECONDS = 5  # 第 n 次重試前等 5 * 2**(n-1) 秒（再加一點 jitter）
 
 # 可由環境變數覆寫（k8s 中 token 放在可寫的 PVC，client_secret 來自 Secret）；預設維持 NAS 上的路徑
 TOKEN_PATH = os.getenv("GOOGLE_TOKEN_PATH", "/app/token.pickle")
@@ -285,33 +292,64 @@ def upload_photo_bytes(creds, photo_path):
     with open(photo_path, "rb") as file:
         binary_data = file.read()
 
-    response = requests.post(UPLOAD_PHOTO_BYTES_ENDPOINT, headers=headers, data=binary_data, timeout=UPLOAD_TIMEOUT)
-    if response.status_code == 200:
-        return response.text
-    else:
-        raise Exception(f"Upload failed: {response.status_code} - {response.text}")
+    for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        try:
+            response = requests.post(UPLOAD_PHOTO_BYTES_ENDPOINT, headers=headers, data=binary_data, timeout=UPLOAD_TIMEOUT)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            error = e
+        else:
+            if response.status_code == 200:
+                if attempt > 1:
+                    logging.info("上傳 %s 第 %s 次嘗試成功", os.path.basename(photo_path), attempt)
+                return response.text
+            error = Exception(f"Upload failed: {response.status_code} - {response.text[:200]}")
+            if response.status_code != 429 and response.status_code < 500:
+                raise error
+        if attempt == UPLOAD_ATTEMPTS:
+            raise error
+        wait = UPLOAD_BACKOFF_SECONDS * 2 ** (attempt - 1) + random.uniform(0, 1)
+        logging.warning("上傳 %s 第 %s 次失敗（%s），%.0f 秒後重試",
+                        os.path.basename(photo_path), attempt, describe_error(error), wait)
+        time.sleep(wait)
+
+
+def describe_error(e):
+    """把例外整理成一行、可以分組的原因，給 log、告警與 DB 用（不含 URL、token）。"""
+    text = str(e)
+    if isinstance(e, requests.Timeout) or "timed out" in text:
+        return "逾時（timeout）"
+    if isinstance(e, requests.ConnectionError):
+        return "連線中斷（ConnectionError）"
+    if text.startswith("Upload failed: "):
+        return "Google 回應 HTTP " + text.split()[2]
+    return f"{type(e).__name__}: {text[:120]}"
+
 
 def add_photos_to_album(creds, album_id, filename_token_mapping):
+    """batchCreate 把已上傳的 bytes 建成照片並加進相簿。
+
+    回傳失敗清單 [(filename, 原因)]。HTTP 200 不代表每張都成功：Google 會在
+    newMediaItemResults 裡逐張回報 status，舊版只看 HTTP 狀態碼，個別失敗會被當成成功。
+    """
     batch_size = 45
     headers = {
         "Content-type": "application/json",
         "Authorization": f"Bearer {creds.token}"
     }
 
-    tokens = list(filename_token_mapping.values())
+    token_to_filename = {t: fname for fname, t in filename_token_mapping.items()}
+    tokens = list(token_to_filename)
+    failures = []
 
     for i in range(0, len(tokens), batch_size):
         batch_tokens = tokens[i:i + batch_size]
-        new_media_items = []
-        for token in batch_tokens:
-            filename = [fname for fname, t in filename_token_mapping.items() if t == token][0]
-            new_media_items.append({
-                "description": "Uploaded via API",
-                "simpleMediaItem": {
-                    "fileName": filename,
-                    "uploadToken": token
-                }
-            })
+        new_media_items = [{
+            "description": "Uploaded via API",
+            "simpleMediaItem": {
+                "fileName": token_to_filename[token],
+                "uploadToken": token
+            }
+        } for token in batch_tokens]
 
         request_body = {
             "albumId": album_id,
@@ -321,6 +359,15 @@ def add_photos_to_album(creds, album_id, filename_token_mapping):
         response = requests.post(ADD_MEDIA_ITEMS_TO_ALBUM_ENDPOINT, json=request_body, headers=headers, timeout=API_TIMEOUT)
         if response.status_code != 200:
             raise Exception(f"Failed to add media items: {response.status_code} - {response.text}")
+
+        results = response.json().get("newMediaItemResults", [])
+        for result in results:
+            status = result.get("status", {})
+            # 成功時 status 是 {"message": "Success"}（沒有 code 或 code == 0）
+            if status.get("code", 0) != 0:
+                filename = token_to_filename.get(result.get("uploadToken"), "?")
+                failures.append((filename, f"加進相簿失敗：{status.get('message', status.get('code'))}"))
+    return failures
 
 def delete_all_photos_from_album(creds, google_album_id):
     service = get_service(creds)

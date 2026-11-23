@@ -3,18 +3,19 @@ from lib.synology import login, list_people, list_selected_people, thumb_photo, 
 from lib.google import (
     get_service, get_or_create_album, add_photos_to_album,
     upload_photo_bytes, delete_all_photos_from_album, move_items_to_trash_album,
-    GoogleAuthError,
+    GoogleAuthError, describe_error,
 )
 from service.google_service import get_photos_upload_to_album
 from flask import jsonify
 from config.config import Config
-from service.batch_service import create_new_batch, update_batch_status
+from collections import Counter
+from service.batch_service import create_new_batch, update_batch_status, finish_batch
 import logging
 from dotenv import load_dotenv
 import requests
 from cachetools import TTLCache
 from service.user_service import get_user_info_service
-from utils.alert import notify_admin, notify_line
+from utils.alert import notify_admin, notify_line, scrub
 from datetime import datetime, time as dtime
 
 load_dotenv()
@@ -27,7 +28,8 @@ PASSWORD = Config.SYNO_PASSWORD
 FID = Config.SYNO_FID
 TIMEZONE = Config.SYNO_TIMEZONE
 NUM_DOWNLOAD_THREADS = 16
-NUM_UPLOAD_THREADS = 16
+# 上傳受限於家裡的上行頻寬：開 16 條只會讓每條都慢到逾時（第 145 批 17 張失敗），4 條就能塞滿
+NUM_UPLOAD_THREADS = 4
 
 face_cache = TTLCache(maxsize=100, ttl=60)
 
@@ -68,13 +70,19 @@ def background_upload(creds, auth, token, album_name, *args, **kwargs):
         release_album(album_name)
 
 
+def summarize_failures(failures):
+    """[(filename, 原因)] → 「上傳 逾時（timeout）×17、下載 連線中斷 ×1」，依次數排序。"""
+    counts = Counter(reason for _, reason in failures)
+    return "、".join(f"{reason} ×{n}" for reason, n in counts.most_common())
+
+
 def _fail_batch(batch_id, token, album_name, person_id, user_reason, error=None):
-    """把批次標成 failed，並同時通知使用者（LINE）與管理員（Telegram）。"""
-    update_batch_status(batch_id, "failed")
+    """把批次標成 failed（原因寫進 DB），並同時通知使用者（LINE）與管理員（Telegram）。"""
+    detail = f"\n{type(error).__name__}: {error}" if error else ""
+    finish_batch(batch_id, "failed", uploaded=0, error_summary=scrub(f"{user_reason}{detail}")[:1000])
     notify_line(token, f"❌ 上傳失敗，第 {batch_id} 批次：{user_reason}")
     if isinstance(error, GoogleAuthError):
         return  # lib.google 已經發過 OAuth 告警（含重新授權步驟），不重複發
-    detail = f"\n{type(error).__name__}: {error}" if error else ""
     notify_admin(f"❌ photo-syncer 上傳失敗｜第 {batch_id} 批次｜相簿「{album_name}」｜person {person_id}\n{user_reason}{detail}")
 
 
@@ -115,19 +123,24 @@ def _background_upload(creds, auth, token, album_name, person_id, album_id, num_
         return
 
     # 成功之後的通知失敗不影響批次狀態（舊版通知失敗會掉進 except，把已上傳成功的批次標成 failed）
-    update_batch_status(batch_id, "success")
-    uploaded, requested, failed = result["uploaded"], result["requested"], result["failed"]
+    uploaded, requested, failures = result["uploaded"], result["requested"], result["failures"]
+    summary = summarize_failures(failures) or None
+    finish_batch(batch_id, "success", uploaded=uploaded, failures=failures, error_summary=summary)
     elapsed = round(time.time() - start_time)
-    logging.info("✅ 第 %s 批次完成：%s/%s 張，耗時 %ss", batch_id, uploaded, requested, elapsed)
 
-    if failed:
-        notify_line(token, f"⚠️ 上傳完成，但只成功 {uploaded}/{requested} 張（{len(failed)} 張失敗）")
+    if failures:
+        logging.warning("⚠️ 第 %s 批次部分失敗：%s/%s 張，耗時 %ss；失敗原因：%s；檔案：%s",
+                        batch_id, uploaded, requested, elapsed, summary, ", ".join(f for f, _ in failures))
+        notify_line(token, f"⚠️ 上傳完成，但只成功 {uploaded}/{requested} 張（{len(failures)} 張失敗：{summary}）")
         notify_admin(
-            f"⚠️ photo-syncer 部分上傳失敗｜第 {batch_id} 批次｜相簿「{album_name}」\n"
-            f"成功 {uploaded}/{requested} 張，失敗 {len(failed)} 張，例如：{', '.join(failed[:5])}",
-            silent=True,
+            f"⚠️ photo-syncer 部分上傳失敗｜第 {batch_id} 批次｜相簿「{album_name}」｜person {person_id}\n"
+            f"成功 {uploaded}/{requested} 張，耗時 {elapsed}s\n"
+            f"原因：{summary}\n"
+            f"例如：{', '.join(f for f, _ in failures[:5])}\n"
+            f"完整清單：uploaded_batches.id = {batch_id}",
         )
     else:
+        logging.info("✅ 第 %s 批次完成：%s/%s 張，耗時 %ss", batch_id, uploaded, requested, elapsed)
         notify_line(token, f"✅ 上傳完成，共上傳 {uploaded} 張照片")
 
 def update_people_list(auth, user_id, notify=True):
@@ -219,7 +232,7 @@ def handle_upload(request, creds, session):
         return jsonify({"error": f"相簿「{album_name}」正在上傳中，請等上一批完成", "busy": True}), 409
 
     start_time = time.time()
-    new_batch = create_new_batch(auth)
+    new_batch = create_new_batch(auth, person_id, num_photos)
     batch_id = new_batch.id if new_batch else None
     if not new_batch:
         release_album(album_name)
@@ -257,13 +270,13 @@ def handle_upload(request, creds, session):
 def run_upload(auth, creds, person_id, album_id, num_photos, google_album_id, token, start_time=None, end_time=None):
     """下載 → 上傳 → 加進相簿。
 
-    回傳 {"requested", "uploaded", "failed"（檔名清單）, "messages"}；
+    回傳 {"requested", "uploaded", "failed"（檔名清單）, "failures"（[(檔名, 原因)]）, "messages"}；
     整批都沒有成果時拋 UploadError（舊版回傳 uploaded=0，外層會把它當成功）。
     """
     download_queue = queue.Queue()
     photo_queue = queue.Queue()
     token_map = {}
-    failed = []
+    failures = []
     lock = threading.Lock()
 
     report = get_photos_upload_to_album(auth, person_id, album_id, num_photos, token, start_time, end_time)
@@ -277,9 +290,10 @@ def run_upload(auth, creds, person_id, album_id, num_photos, google_album_id, to
         download_queue.put(photo)
 
     def record_failure(filename, stage, error):
-        logging.warning("%s %s 失敗：%s", stage, filename, error)
+        reason = f"{stage} {describe_error(error)}"
+        logging.warning("%s %s 失敗：%s", stage, filename, scrub(error))
         with lock:
-            failed.append(filename)
+            failures.append((filename, reason))
 
     def download_worker():
         # download_queue 在啟動前就放滿了，空了就代表沒工作
@@ -340,14 +354,21 @@ def run_upload(auth, creds, person_id, album_id, num_photos, google_album_id, to
         raise UploadError(f"{len(photos)} 張照片全部下載或上傳失敗")
 
     try:
-        add_photos_to_album(creds, google_album_id, token_map)
+        album_failures = add_photos_to_album(creds, google_album_id, token_map) or []
     except Exception as e:
         raise UploadError("照片已上傳，但加進 Google 相簿失敗") from e
+    for filename, reason in album_failures:
+        logging.warning("加進相簿 %s 失敗：%s", filename, reason)
+    failures.extend(album_failures)
+    uploaded = len(token_map) - len(album_failures)
+    if uploaded <= 0:
+        raise UploadError(f"{len(photos)} 張照片都沒能加進 Google 相簿：{summarize_failures(failures)}")
 
     return {
         "requested": len(photos),
-        "uploaded": len(token_map),
-        "failed": failed,
+        "uploaded": uploaded,
+        "failed": [f for f, _ in failures],
+        "failures": failures,
         "messages": report.get("messages", []),
     }
 
