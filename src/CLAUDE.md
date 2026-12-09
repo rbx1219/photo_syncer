@@ -23,7 +23,8 @@
 | POST | `/sync_interval_time_photos` body `{personID, start_time, end_time}` (YYYY-MM-DD) | sync | 依區間重抓 |
 | POST | `/delete_photo` body `{filenames, album_name}` | delete | 從 Google 相簿移除並刪除 ExistPerson |
 | GET | `/upload_records?personID=` | photo | 已上傳（ExistPerson）且非黑名單的照片，隨機排序 |
-| POST | `/blacklist_photo` / `/remove_blacklist` body `{photo_id, reason}`；GET `/blacklist` | blacklist | 黑名單 CRUD |
+| POST | `/blacklist_photo` / `/remove_blacklist` body `{photo_id, reason}`；GET `/blacklist`（最近加的在前，含 `shooting_time`） | blacklist | 黑名單 CRUD |
+| GET | `/blacklist/thumb/<photo_id>?size=sm\|m\|xl` | blacklist | 黑名單照片的 Synology 縮圖（admin-ui 用）。**只給黑名單裡的**；來源是 `PROXY_IPS`（預設 .163 nginx，外網）一律 403。`lib/synology_thumb.py`：**自己的 requests.Session**（共用 lib/synology.py 的 session 會換掉上傳中的 cookie），Browse.Item get 拿 cache_key → SYNO.Foto.Thumbnail，記憶體快取 24h |
 | GET | `/upload_batches` | batch | 列出所有 UploadBatch |
 | POST | `/list_albums?token=` | album | 列出 Google 相簿（略過「待刪除照片」），POST 到 LINE `/api/line/album` |
 
