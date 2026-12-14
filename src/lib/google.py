@@ -325,10 +325,14 @@ def describe_error(e):
     return f"{type(e).__name__}: {text[:120]}"
 
 
-def add_photos_to_album(creds, album_id, filename_token_mapping):
+def add_photos_to_album(creds, album_id, filename_token_mapping, file_names=None):
     """batchCreate 把已上傳的 bytes 建成照片並加進相簿。
 
-    回傳失敗清單 [(filename, 原因)]。HTTP 200 不代表每張都成功：Google 會在
+    filename_token_mapping：{key: upload token}。key 預設就是檔名；檔名會重複時（iPhone 編號到 9999 會重來，
+    同一批可能有兩張 IMG_9776.HEIC）改用不會重複的 key（例如 Synology item id），再用 file_names {key: 檔名}
+    告訴 Google 檔名。
+
+    回傳失敗清單 [(檔名, 原因)]。HTTP 200 不代表每張都成功：Google 會在
     newMediaItemResults 裡逐張回報 status，舊版只看 HTTP 狀態碼，個別失敗會被當成成功。
     """
     batch_size = 45
@@ -337,7 +341,8 @@ def add_photos_to_album(creds, album_id, filename_token_mapping):
         "Authorization": f"Bearer {creds.token}"
     }
 
-    token_to_filename = {t: fname for fname, t in filename_token_mapping.items()}
+    file_names = file_names or {}
+    token_to_filename = {t: file_names.get(key, key) for key, t in filename_token_mapping.items()}
     tokens = list(token_to_filename)
     failures = []
 

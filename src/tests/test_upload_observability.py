@@ -69,7 +69,7 @@ def test_slow_download_does_not_strand_uploaders(upload_env):
 def test_upload_failure_is_counted(upload_env):
     _, up, _ = upload_env
     def flaky(creds, path):
-        if path.endswith("p0.jpg"):
+        if path.endswith("/0_p0.jpg"):
             raise RuntimeError("Upload failed: 429")
         return "t"
     up.side_effect = flaky
@@ -279,6 +279,36 @@ def test_album_item_failures_reduce_uploaded_count(upload_env):
     result = run_with_deadline(call_run_upload)
     assert result["uploaded"] == 5
     assert result["failures"] == [("p3.jpg", "加進相簿失敗：x")]
+
+
+def test_duplicate_filenames_do_not_clobber_each_other(upload_env):
+    """同一批兩張同名照片（IMG_9776.HEIC 事件）：暫存檔、upload token、Google 檔名各自獨立。"""
+    dl, up, add = upload_env
+    dupes = [{"id": 7, "filename": "IMG_9776.HEIC"}, {"id": 8, "filename": "IMG_9776.HEIC"}]
+    def fake_download(auth, p, save_path):
+        open(save_path, "w").write(str(p["id"]))
+    dl.side_effect = fake_download
+    up.side_effect = lambda creds, path: "tok-" + open(path).read()
+    add.return_value = []
+    with patch.object(us, "get_photos_upload_to_album", return_value={"photos": dupes, "messages": []}):
+        result = run_with_deadline(lambda: us.run_upload("auth", "creds", 1, None, 2, "galbum", "tok"))
+    assert result["uploaded"] == 2 and result["failed"] == []
+    token_map = add.call_args.args[2]
+    assert token_map == {7: "tok-7", 8: "tok-8"}
+    assert add.call_args.kwargs["file_names"] == {7: "IMG_9776.HEIC", 8: "IMG_9776.HEIC"}
+
+
+def test_add_photos_sends_real_file_names():
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"newMediaItemResults": [
+        {"uploadToken": "t1", "status": {"message": "Success"}},
+        {"uploadToken": "t2", "status": {"code": 3, "message": "bad"}}]}
+    with patch.object(g.requests, "post", return_value=resp) as post:
+        failures = g.add_photos_to_album(MagicMock(token="t"), "alb", {7: "t1", 8: "t2"},
+                                         file_names={7: "IMG_9776.HEIC", 8: "IMG_9776.HEIC"})
+    assert failures == [("IMG_9776.HEIC", "加進相簿失敗：bad")]
+    sent = post.call_args.kwargs["json"]["newMediaItems"]
+    assert [m["simpleMediaItem"]["fileName"] for m in sent] == ["IMG_9776.HEIC", "IMG_9776.HEIC"]
 
 
 def test_all_album_items_failing_raises(upload_env):

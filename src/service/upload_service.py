@@ -267,6 +267,12 @@ def handle_upload(request, creds, session):
         "message": f"同步作業已在背景啟動，使用者:{user_info.get('name')}, 第{new_batch.id}批次, 上傳時間{batch_time}"
     })
 
+def temp_path(p):
+    """下載暫存路徑：前面加 Synology id。檔名會重複（iPhone 編號到 9999 會重來），
+    只用檔名時同一批兩張 IMG_9776.HEIC 會互相覆蓋，先傳完的刪掉暫存檔 → 另一張 FileNotFoundError。"""
+    return os.path.join(DOWNLOAD_DIR, f"{p['id']}_{p['filename']}")
+
+
 def run_upload(auth, creds, person_id, album_id, num_photos, google_album_id, token, start_time=None, end_time=None):
     """下載 → 上傳 → 加進相簿。
 
@@ -302,10 +308,10 @@ def run_upload(auth, creds, person_id, album_id, num_photos, google_album_id, to
                 p = download_queue.get_nowait()
             except queue.Empty:
                 return
-            saved_path = os.path.join(DOWNLOAD_DIR, p['filename'])
+            saved_path = temp_path(p)
             try:
                 download_photo(auth, p, save_path=saved_path)
-                photo_queue.put(p['filename'])
+                photo_queue.put(p)
             except Exception as e:
                 # 舊版沒接例外：thread 直接死掉、task_done 沒呼叫，download_queue.join() 永遠卡住
                 record_failure(p['filename'], "下載", e)
@@ -319,17 +325,17 @@ def run_upload(auth, creds, person_id, album_id, num_photos, google_album_id, to
     def upload_worker():
         # 收到 None 才結束（舊版 queue 空 2 秒就結束，下載比較慢時 uploader 會先走光，photo_queue.join() 永遠卡住）
         while True:
-            filename = photo_queue.get()
-            if filename is None:
+            p = photo_queue.get()
+            if p is None:
                 photo_queue.task_done()
                 return
-            saved_path = os.path.join(DOWNLOAD_DIR, filename)
+            saved_path = temp_path(p)
             try:
                 token_filename = upload_photo_bytes(creds, saved_path)
                 with lock:
-                    token_map[filename] = token_filename
+                    token_map[p['id']] = token_filename
             except Exception as e:
-                record_failure(filename, "上傳", e)
+                record_failure(p['filename'], "上傳", e)
             finally:
                 # 下載的原圖只是上傳用的暫存：bytes 已送到 Google（之後 batchCreate 只用 upload token），立即刪除
                 # （舊版從不刪除，NAS 上累積到 7,651 張 / 19G）
@@ -354,7 +360,8 @@ def run_upload(auth, creds, person_id, album_id, num_photos, google_album_id, to
         raise UploadError(f"{len(photos)} 張照片全部下載或上傳失敗")
 
     try:
-        album_failures = add_photos_to_album(creds, google_album_id, token_map) or []
+        album_failures = add_photos_to_album(creds, google_album_id, token_map,
+                                             file_names={p['id']: p['filename'] for p in photos}) or []
     except Exception as e:
         raise UploadError("照片已上傳，但加進 Google 相簿失敗") from e
     for filename, reason in album_failures:
